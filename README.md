@@ -1,8 +1,10 @@
 # dep-guard
 
-Automated dependency vulnerability and end-of-life (EOL) remediation for Python projects, powered by the [Devin API v3](https://docs.devin.ai/api-reference/common-flows).
+Automated dependency vulnerability and end-of-life (EOL) remediation service, powered by the [Devin API v3](https://docs.devin.ai/api-reference/common-flows).
 
-dep-guard receives security webhook events (CVE or EOL). **Triage** only gates on **CVSS score** (CVE) or **EOL date** (EOL). `requirements/base.txt` is an optional hint; **Devin Step 1** searches the codebase for the real pinned version and whether the alert applies.
+dep-guard receives security webhook events (CVE or EOL). **Triage** only gates on **CVSS score** (CVE) or **EOL date** (EOL), then Devin verifies whether the repository’s pinned version is actually affected. `requirements/base.txt` is a recommended optional hint (format: `name==version`); if it’s missing, Devin searches the repo for the pinned dependency information.
+
+When a finding is actionable, dep-guard runs a Devin remediation session and reports progress by creating/updating a GitHub issue, then opens a PR with the changes.
 
 ## How it works
 
@@ -20,6 +22,9 @@ Webhook (CVE/EOL)
 
 The HTTP handler returns **202 Accepted** immediately; all remediation runs asynchronously in the background.
 
+## Business value
+dep-guard turns security findings into actual engineering work: it automatically decides which alerts are actionable, uses Devin to locate the pinned dependency and generate a migration plan, and then opens a PR. The GitHub issue provides an audit trail of what was found, what Devin did, and where the result landed—so teams don’t have to manually coordinate fixes across multiple tools.
+
 ## Prerequisites
 
 | Requirement | Notes |
@@ -27,18 +32,18 @@ The HTTP handler returns **202 Accepted** immediately; all remediation runs asyn
 | [Devin service user API key](https://docs.devin.ai/api-reference/common-flows) | Starts with `cog_`; create under **Settings → Service Users** |
 | Devin organization ID | Same settings page as your API key |
 | GitHub personal access token | **Classic PAT**: `repo` scope. **Fine-grained PAT**: grant repository access + **Issues: Read and write** and **Contents: Read-only**. If your org uses SSO, authorize the token. |
-| GitHub fork | Must contain `requirements/base.txt` (e.g. a fork of [Apache Superset](https://github.com/apache/superset)) |
+| GitHub fork | Target repo. `requirements/base.txt` is recommended as an optional pinned-dependency hint (format: `name==version`); if it’s missing, Devin searches the repository instead. (The included example payloads assume a Superset-style fork.) |
 | Docker (optional) | For containerized deployment |
 
 ## Platforms
 
 dep-guard runs in a **Linux container** (`node:20-slim`), so behavior is the same on **Windows, macOS, and Linux** hosts. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine on Linux), copy `.env`, and use `docker compose` from the `dep-guard` directory.
 
-Demo scripts only **POST to localhost:3000**; they do not run inside the container:
+Local event simulators (optional) only **POST payloads to localhost:3000**; they do not run inside the container:
 
 | Host | Scripts |
 |------|---------|
-| macOS / Linux | `./demo/send-cve.sh`, `./demo/send-eol.sh` (requires `curl`; uses `python3` for display metadata) |
+| macOS / Linux | `./demo/send-cve.sh`, `./demo/send-eol.sh` (requires `curl`) |
 | Windows | `.\demo\send-cve.ps1`, `.\demo\send-eol.ps1` |
 
 Optional local run without Docker: **Node.js 20+** on any OS (`npm install` && `npm start`).
@@ -133,7 +138,7 @@ Send a `POST` to `/webhook` with `Content-Type: application/json`.
 
 The server validates the payload, returns **202** immediately, and processes the event in the background. Watch structured JSON logs (or `docker compose logs -f`) to follow progress.
 
-### Live demo (recommended)
+### Local event simulators (optional)
 
 Use the checked-in payload and script to simulate an upstream security feed (NVD, Snyk, etc.):
 
@@ -166,7 +171,7 @@ Optional: `-BaseUrl` / `--base-url` if not using `http://localhost:3000`.
 | `send-cve` | `payloads/cve-critical.json` | `pyarrow` vulnerability, CVSS 9.8 → `CRITICAL` remediation |
 | `send-eol` | `payloads/eol-sqlalchemy.json` | `sqlalchemy` 1.4.x below 2.x successor, past EOL date → `EOL` remediation |
 
-Adjust JSON under `demo/payloads/` if your fork’s `requirements/base.txt` differs. For Superset-style forks, `sqlalchemy==1.4.x` with `successor_version` `2.x` and an EOL date in the past (or within `EOL_WARNING_DAYS`) will triage as **EOL**.
+Adjust JSON under `demo/payloads/` to match your repo’s dependency inventory (`requirements/base.txt`). The demo is set up so the sample payloads will be triaged as **CRITICAL/HIGH** (CVE) or **EOL** (EOL).
 
 `send-event.ps1` / `send-event.sh` remain available for custom payloads (`-Payload` / `--payload`).
 
@@ -221,9 +226,9 @@ curl -s -X POST http://localhost:3000/webhook \
   -d @demo/payloads/eol-sqlalchemy.json
 ```
 
-### Low-severity CVE (LOG_ONLY demo)
+### Low-severity CVE (log-only)
 
-Findings below `CVSS_HIGH_THRESHOLD` are logged but do **not** create a GitHub issue or Devin sessions—useful for demonstrating threshold behavior:
+Findings below `CVSS_HIGH_THRESHOLD` are logged but do **not** create a GitHub issue or start Devin sessions—useful for demonstrating threshold behavior:
 
 ```json
 {
@@ -234,7 +239,7 @@ Findings below `CVSS_HIGH_THRESHOLD` are logged but do **not** create a GitHub i
   "affected_range": ">=0.14.0,<14.0.1",
   "cvss_score": 4.5,
   "severity": "MEDIUM",
-  "description": "Example low-severity finding for threshold demo.",
+  "description": "Example low-severity finding for threshold testing.",
   "published": "2023-11-09",
   "source": "NVD"
 }
@@ -242,12 +247,13 @@ Findings below `CVSS_HIGH_THRESHOLD` are logged but do **not** create a GitHub i
 
 ## Triage behavior
 
-| Event | Affected when | Action |
-|-------|----------------|--------|
-| **CVE** | Package in `requirements/base.txt` and pinned version in `affected_range` | `CRITICAL` / `HIGH` → full remediation; below high threshold → `LOG_ONLY` |
-| **EOL** | Package in inventory, below successor version, and EOL date within warning window | `EOL` → full remediation |
+| Event | Affected when (triage) | Action |
+|-------|--------------------------|--------|
+| **CVE** | `cvss_score` >= `CVSS_HIGH_THRESHOLD` | Start Devin remediation (`HIGH` / `CRITICAL`); Devin Step 1 confirms whether the repo’s pinned version is actually within the affected range. |
+| **CVE** | `cvss_score` < `CVSS_HIGH_THRESHOLD` | `LOG_ONLY` (no GitHub issue, no Devin session). |
+| **EOL** | `eol_date` is within `EOL_WARNING_DAYS` (or already past) | Start Devin remediation; Devin Step 1 confirms the pinned version vs successor/EOL range. |
 
-## What to expect during a demo
+## What to expect during an event run
 
 1. Start dep-guard: `docker compose up --build`
 2. Tail logs: `docker compose logs -f`
@@ -257,7 +263,7 @@ Findings below `CVSS_HIGH_THRESHOLD` are logged but do **not** create a GitHub i
 After a successful **202** response, logs should show a clear story:
 
 1. Webhook received  
-2. Inventory fetched (package count)  
+2. Inventory fetched (package count, if `requirements/base.txt` is present)  
 3. Triage decision (`CRITICAL`, `HIGH`, `EOL`, or `LOG_ONLY`)  
 4. GitHub issue created (if actionable)  
 5. One Devin session: assess → plan → execute via follow-up messages (`POST .../sessions/{id}/messages`)  
@@ -269,7 +275,7 @@ Example log line:
 {"level":"info","package":"pyarrow","step":3,"prUrl":"https://github.com/.../pull/42","message":"PR opened — remediation complete"}
 ```
 
-Devin sessions can take a long time (poll interval defaults to 30 seconds; timeout defaults to 2 hours for the full run). Plan accordingly for live demos.
+Devin sessions can take a long time (poll interval defaults to 30 seconds; timeout defaults to 2 hours for the full run). Plan accordingly for real runs (and interview demos).
 
 For steps 1 and 2, `waiting_for_user` means Devin finished that turn; dep-guard sends the next prompt in the **same** session and continues. On the final step, dep-guard waits for `exit` or `finished`. If Devin blocks on step 3 without a real completion, orchestration stops and comments on the GitHub issue with the session link.
 
@@ -279,10 +285,10 @@ For steps 1 and 2, `waiting_for_user` means Devin finished that turn; dep-guard 
 dep-guard/
 ├── demo/
 │   ├── payloads/
-│   │   ├── cve-critical.json   # Demo: critical CVE (pyarrow)
-│   │   └── eol-sqlalchemy.json # Demo: EOL / out of support (sqlalchemy 1.4.x)
-│   ├── send-cve.sh / send-eol.sh   # Demo entry points (macOS / Linux)
-│   ├── send-cve.ps1 / send-eol.ps1 # Demo entry points (Windows)
+│   │   ├── cve-critical.json   # Example: critical CVE (pyarrow)
+│   │   └── eol-sqlalchemy.json # Example: EOL / out of support (sqlalchemy 1.4.x)
+│   ├── send-cve.sh / send-eol.sh   # Local simulator entry points (macOS / Linux)
+│   ├── send-cve.ps1 / send-eol.ps1 # Local simulator entry points (Windows)
 │   ├── send-event.sh / send-event.ps1 # Custom payload (low-level)
 ├── src/
 │   ├── index.js              # Express entry point
