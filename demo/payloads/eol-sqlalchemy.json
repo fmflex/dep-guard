@@ -1,0 +1,9 @@
+{
+  "type": "EOL",
+  "package": "sqlalchemy",
+  "ecosystem": "PyPI",
+  "eol_range": "<2.0.0",
+  "eol_date": "2024-01-01",
+  "successor_version": "2.x",
+  "source": "endoflife.date"
+}
